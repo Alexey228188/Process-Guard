@@ -3,6 +3,8 @@ import threading
 import psutil
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from core.win_integration import enable_se_debug_privilege
+
 
 class ProcessGuard(QThread):
     """Monitors processes, suspends locked ones, waits for UI verdict."""
@@ -21,7 +23,7 @@ class ProcessGuard(QThread):
         # state
         self._seen = set()            # (pid, create_time)
         self._pending = {}            # pid -> exe_lower
-        self._approved_pids = set()   # pids approved in current run
+        self._approved_pids = set()
         self._approved_exes = {}      # exe_lower -> expiry_ts or None
 
     # --- public API ---
@@ -29,14 +31,14 @@ class ProcessGuard(QThread):
         self._running = False
 
     def approve(self, exe_lower: str, pid: int):
-        """Approve a specific pid. Kept for backward compatibility.
-        Marking the exe as approved also auto-approves all pending pids for it."""
         with self._lock:
             self._pending.pop(pid, None)
             self._approved_pids.add(pid)
             mode = self.config.session_mode
             if mode == "session":
-                self._approved_exes[exe_lower] = time.time() + self.config.session_minutes * 60
+                self._approved_exes[exe_lower] = (
+                    time.time() + self.config.session_minutes * 60
+                )
             elif mode == "forever":
                 self._approved_exes[exe_lower] = None
         try:
@@ -45,7 +47,6 @@ class ProcessGuard(QThread):
             pass
 
     def deny(self, exe_lower: str, pid: int):
-        """Kill a specific pid. Kept for backward compatibility."""
         with self._lock:
             self._pending.pop(pid, None)
         try:
@@ -55,18 +56,21 @@ class ProcessGuard(QThread):
         self.process_killed.emit(exe_lower, pid)
 
     def approve_exe(self, exe_lower: str):
-        """Approve ALL pending processes for the given exe path and mark it as
-        approved for the configured session mode. Used when the user enters the
-        correct password in the dialog for this exe. Handles the case where the
-        same app was launched multiple times while one dialog was open."""
+        """Одобряет все pending-процессы данного .exe. См. часть про
+        дедупликацию диалогов: одно окно на приложение обслуживает
+        несколько параллельных запусков."""
         pids_to_resume = []
         with self._lock:
             mode = self.config.session_mode
             if mode == "session":
-                self._approved_exes[exe_lower] = time.time() + self.config.session_minutes * 60
+                self._approved_exes[exe_lower] = (
+                    time.time() + self.config.session_minutes * 60
+                )
             elif mode == "forever":
                 self._approved_exes[exe_lower] = None
-            pids_to_resume = [p for p, e in self._pending.items() if e == exe_lower]
+            pids_to_resume = [
+                p for p, e in self._pending.items() if e == exe_lower
+            ]
             for p in pids_to_resume:
                 self._pending.pop(p, None)
                 self._approved_pids.add(p)
@@ -77,11 +81,11 @@ class ProcessGuard(QThread):
                 pass
 
     def deny_exe(self, exe_lower: str):
-        """Kill ALL pending processes for the given exe path. Used when the user
-        cancels the dialog or enters the wrong password."""
         pids_to_kill = []
         with self._lock:
-            pids_to_kill = [p for p, e in self._pending.items() if e == exe_lower]
+            pids_to_kill = [
+                p for p, e in self._pending.items() if e == exe_lower
+            ]
             for p in pids_to_kill:
                 self._pending.pop(p, None)
         for p in pids_to_kill:
@@ -93,8 +97,7 @@ class ProcessGuard(QThread):
             self.process_killed.emit(exe_lower, p)
 
     def deny_all_pending(self):
-        """Kill every pending pid (used on app exit to avoid orphan suspended
-        processes that stay frozen after Process Guard terminates)."""
+        """Убивает все pending-процессы (безопасность при выходе)."""
         pids_to_kill = []
         with self._lock:
             pids_to_kill = list(self._pending.keys())
@@ -106,8 +109,6 @@ class ProcessGuard(QThread):
                 pass
 
     def get_pending_pids_for_exe(self, exe_lower: str) -> list:
-        """Return list of pids currently pending (suspended, waiting for
-        password) for the given exe path."""
         with self._lock:
             return [p for p, e in self._pending.items() if e == exe_lower]
 
@@ -118,7 +119,6 @@ class ProcessGuard(QThread):
 
     # --- internals ---
     def _is_exe_approved(self, exe_l: str) -> bool:
-        """Caller holds lock."""
         if exe_l not in self._approved_exes:
             return False
         exp = self._approved_exes[exe_l]
@@ -130,6 +130,16 @@ class ProcessGuard(QThread):
         return False
 
     def run(self):
+        # Требует, чтобы процесс был elevated (см. elevate_if_needed в main.py).
+        # Без этого psutil будет получать AccessDenied на процессах от админа
+        # и пропускать их без запроса пароля.
+        ok = enable_se_debug_privilege()
+        if not ok:
+            print(
+                "Process Guard: SeDebugPrivilege not enabled. "
+                "Запустите приложение от имени администратора для полной защиты."
+            )
+
         while self._running:
             try:
                 self._scan_once()
@@ -157,7 +167,10 @@ class ProcessGuard(QThread):
                 self._seen.add(key)
                 try:
                     exe = proc.exe()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    # Не смогли прочитать путь к .exe. Если процесс elevated, а мы
+                    # нет - пропускаем. При корректном UAC+SeDebugPrivilege этого
+                    # не происходит.
                     continue
                 if not exe:
                     continue
@@ -173,6 +186,14 @@ class ProcessGuard(QThread):
                 try:
                     proc.suspend()
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    # Не удалось приостановить. При UAC+SeDebugPrivilege
+                    # этого не должно происходить. Как fallback - пробуем
+                    # убить процесс, чтобы пользователь не мог его запустить
+                    # в обход пароля.
+                    try:
+                        proc.kill()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
                     continue
                 with self._lock:
                     self._pending[pid] = exe_l
@@ -181,14 +202,15 @@ class ProcessGuard(QThread):
                 continue
 
     def _cleanup_once(self):
-        # every ~2s prune dead pids from seen cache
         now = time.time()
         if getattr(self, "_last_cleanup", 0) + 2.0 > now:
             return
         self._last_cleanup = now
         with self._lock:
-            dead_exes = [k for k, v in self._approved_exes.items()
-                         if v is not None and v < now]
+            dead_exes = [
+                k for k, v in self._approved_exes.items()
+                if v is not None and v < now
+            ]
             for k in dead_exes:
                 del self._approved_exes[k]
             dead_pids = []

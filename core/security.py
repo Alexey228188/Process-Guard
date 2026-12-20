@@ -4,11 +4,26 @@ import json
 import base64
 import hashlib
 import secrets
-import winreg
 from pathlib import Path
 from datetime import datetime
 
+from core.win_integration import (
+    write_autostart, remove_autostart, is_autostart_enabled as _is_autostart_enabled,
+)
+
 APP_NAME = "ProcessGuard"
+APP_VERSION = "1.1.0"
+
+# ---------------------------------------------------------------------------
+# ЗАМЕНИТЕ ЗДЕСЬ СВОИ ССЫЛКИ ПРИ НЕОБХОДИМОСТИ:
+# ---------------------------------------------------------------------------
+GITHUB_URL = "https://github.com/Alexey228188/Process-Guard"
+DISCORD_URL = "https://discord.gg/RwswhHZdCU"
+GITHUB_API_LATEST = (
+    "https://api.github.com/repos/Alexey228188/Process-Guard/releases/latest"
+)
+# ---------------------------------------------------------------------------
+
 CONFIG_DIR = Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
 PBKDF2_ROUNDS = 200_000
@@ -17,24 +32,23 @@ PBKDF2_ROUNDS = 200_000
 def hash_password(password: str, salt: bytes = None):
     if salt is None:
         salt = secrets.token_bytes(16)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
+    h = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS
+    )
     return base64.b64encode(salt).decode(), base64.b64encode(h).decode()
 
 
 def verify_password(password: str, salt_b64: str, hash_b64: str) -> bool:
     try:
         salt = base64.b64decode(salt_b64)
-        h = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
-        return secrets.compare_digest(base64.b64encode(h).decode(), hash_b64)
+        h = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS
+        )
+        return secrets.compare_digest(
+            base64.b64encode(h).decode(), hash_b64
+        )
     except Exception:
         return False
-
-
-def _exe_command():
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
-    script = os.path.abspath(sys.argv[0])
-    return f'"{sys.executable}" "{script}"'
 
 
 class Config:
@@ -42,7 +56,7 @@ class Config:
         "password_salt": None,
         "password_hash": None,
         "locked_apps": [],
-        "session_mode": "session",   # always | session | forever
+        "session_mode": "session",
         "session_minutes": 5,
         "autostart": True,
         "start_minimized": False,
@@ -92,7 +106,9 @@ class Config:
     def verify_password(self, password: str) -> bool:
         if not self.has_password():
             return False
-        return verify_password(password, self._data["password_salt"], self._data["password_hash"])
+        return verify_password(
+            password, self._data["password_salt"], self._data["password_hash"]
+        )
 
     # --- locked apps ---
     @property
@@ -142,43 +158,17 @@ class Config:
         self._data["session_minutes"] = value
         self.save()
 
-    # --- autostart ---
+    # --- autostart (через win_integration: с корректным StartupApproved) ---
     def set_autostart(self, enabled: bool):
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0, winreg.KEY_SET_VALUE,
-            )
-            if enabled:
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _exe_command())
-            else:
-                try:
-                    winreg.DeleteValue(key, APP_NAME)
-                except FileNotFoundError:
-                    pass
-            winreg.CloseKey(key)
-            self._data["autostart"] = enabled
-            self.save()
-        except Exception as e:
-            print(f"Autostart error: {e}")
+        if enabled:
+            write_autostart(APP_NAME)
+        else:
+            remove_autostart(APP_NAME)
+        self._data["autostart"] = bool(enabled)
+        self.save()
 
     def is_autostart_enabled(self) -> bool:
-        try:
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0, winreg.KEY_READ,
-            )
-            try:
-                winreg.QueryValueEx(key, APP_NAME)
-                return True
-            except FileNotFoundError:
-                return False
-            finally:
-                winreg.CloseKey(key)
-        except Exception:
-            return False
+        return _is_autostart_enabled(APP_NAME)
 
     # --- start minimized ---
     @property
@@ -220,4 +210,3 @@ class Config:
             self._data["password_salt"] = salt
             self._data["password_hash"] = h
         self.save()
-        

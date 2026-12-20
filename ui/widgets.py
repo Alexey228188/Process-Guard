@@ -1,11 +1,15 @@
 import math
+from datetime import datetime
+from PyQt6.QtSvg import QSvgRenderer
+from PyQt6.QtCore import QByteArray
+
 from PyQt6.QtWidgets import (
     QWidget, QPushButton, QLabel, QLineEdit, QFrame, QHBoxLayout,
     QVBoxLayout, QListView, QStyledItemDelegate, QAbstractItemView,
-    QSpinBox, QFileIconProvider, QStyle, QSizePolicy,
+    QSpinBox, QAbstractSpinBox, QFileIconProvider, QStyle, QSizePolicy,
 )
 from PyQt6.QtCore import (
-    Qt, QSize, QRectF, QRect, QPoint, QPointF, QTimer, QEvent,
+    Qt, QSize, QRectF, QRect, QPoint, QPointF, QTimer, QEvent, QObject,
     QAbstractListModel, QModelIndex, QFileInfo, pyqtSignal,
     pyqtProperty, QPropertyAnimation, QEasingCurve,
 )
@@ -31,6 +35,49 @@ class C:
     SUCCESS = "#22C55E"
     WARNING = "#D97706"
     TRACK_OFF = "#3F3F46"
+    # Официальные векторные контуры логотипов. fill="currentColor" заменяется
+# на актуальный цвет при отрисовке через SvgIconButton._render_icon.
+GITHUB_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+    'fill="currentColor">'
+    '<path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 '
+    '8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04'
+    '-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7'
+    'c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 '
+    '1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605'
+    '-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22'
+    '-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 '
+    '1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 '
+    '3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 '
+    '0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 '
+    '2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 '
+    '12.297c0-6.627-5.373-12-12-12"/>'
+    '</svg>'
+)
+
+DISCORD_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+    'fill="currentColor">'
+    '<path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 '
+    '0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 '
+    '0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 '
+    '19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 '
+    '13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 '
+    '3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076'
+    '.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 '
+    '1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 '
+    '1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198'
+    '.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892'
+    '.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 '
+    '0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032'
+    '-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z'
+    'M8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 '
+    '2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418'
+    '-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333'
+    '.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 '
+    '2.418-2.157 2.418z"/>'
+    '</svg>'
+)
 
 
 # ---------------- Icon caches ----------------
@@ -52,8 +99,6 @@ def get_file_icon(path: str) -> QIcon:
 
 
 def get_file_pixmap(path: str, size: int = 32) -> QPixmap:
-    """Ленивая загрузка QPixmap с кэшем по (путь, размер).
-    Делегат QListView рисует pixmap напрямую: это значительно быстрее QIcon.paint."""
     key = (path, size)
     cached = _pixmap_cache.get(key)
     if cached is not None:
@@ -140,6 +185,18 @@ def draw_icon(kind: str, size: int, color: QColor) -> QIcon:
     elif kind == "minimize":
         p.drawLine(QPointF(s * 0.26, s * 0.52), QPointF(s * 0.74, s * 0.52))
 
+    elif kind == "maximize":
+        p.drawRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52))
+
+    elif kind == "restore":
+        p.drawRect(QRectF(s * 0.16, s * 0.32, s * 0.52, s * 0.52))
+        path = QPainterPath()
+        path.moveTo(s * 0.32, s * 0.32)
+        path.lineTo(s * 0.32, s * 0.16)
+        path.lineTo(s * 0.84, s * 0.16)
+        path.lineTo(s * 0.84, s * 0.68)
+        p.drawPath(path)
+
     elif kind == "close":
         p.drawLine(QPointF(s * 0.30, s * 0.30), QPointF(s * 0.70, s * 0.70))
         p.drawLine(QPointF(s * 0.70, s * 0.30), QPointF(s * 0.30, s * 0.70))
@@ -164,7 +221,6 @@ def draw_icon(kind: str, size: int, color: QColor) -> QIcon:
         p.drawLine(QPointF(s * 0.74, s * 0.36), QPointF(s * 0.60, s * 0.32))
 
     elif kind == "warning":
-        # Треугольник с восклицательным знаком
         path = QPainterPath()
         path.moveTo(s * 0.50, s * 0.12)
         path.lineTo(s * 0.90, s * 0.86)
@@ -173,6 +229,49 @@ def draw_icon(kind: str, size: int, color: QColor) -> QIcon:
         p.drawPath(path)
         p.drawLine(QPointF(s * 0.50, s * 0.40), QPointF(s * 0.50, s * 0.62))
         p.drawEllipse(QPointF(s * 0.50, s * 0.74), s * 0.024, s * 0.024)
+
+    elif kind == "github":
+        # Упрощенный GitHub mark: круг + силуэт кота (голова + уши + изгиб тела)
+        cx, cy = s * 0.5, s * 0.5
+        r = s * 0.42
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        # Голова (круг в верхней части)
+        p.drawEllipse(QPointF(cx, cy - r * 0.10), r * 0.45, r * 0.45)
+        # Левое ухо
+        p.drawLine(QPointF(cx - r * 0.32, cy - r * 0.35),
+                   QPointF(cx - r * 0.52, cy - r * 0.82))
+        p.drawLine(QPointF(cx - r * 0.52, cy - r * 0.82),
+                   QPointF(cx - r * 0.05, cy - r * 0.52))
+        # Правое ухо
+        p.drawLine(QPointF(cx + r * 0.32, cy - r * 0.35),
+                   QPointF(cx + r * 0.52, cy - r * 0.82))
+        p.drawLine(QPointF(cx + r * 0.52, cy - r * 0.82),
+                   QPointF(cx + r * 0.05, cy - r * 0.52))
+        # Нижняя часть (тело/хвост)
+        p.drawArc(QRectF(cx - r * 0.55, cy + r * 0.10, r * 1.10, r * 0.70),
+                  180 * 16, 180 * 16)
+
+    elif kind == "discord":
+        # Упрощенный Discord mark: контроллер-подобная форма + два глаза
+        cx, cy = s * 0.5, s * 0.5
+        bw = s * 0.72
+        bh = s * 0.52
+        p.drawRoundedRect(
+            QRectF(cx - bw / 2, cy - bh / 2, bw, bh),
+            bh * 0.45, bh * 0.45,
+        )
+        # Левый и правый "рожки" контроллера
+        p.drawArc(QRectF(cx - bw / 2 - bh * 0.18, cy - bh * 0.30,
+                         bh * 0.45, bh * 0.60),
+                  90 * 16, 180 * 16)
+        p.drawArc(QRectF(cx + bw / 2 - bh * 0.27, cy - bh * 0.30,
+                         bh * 0.45, bh * 0.60),
+                  -90 * 16, 180 * 16)
+        # Два глаза
+        eye_r = s * 0.05
+        eye_y = cy - s * 0.02
+        p.drawEllipse(QPointF(cx - s * 0.13, eye_y), eye_r, eye_r)
+        p.drawEllipse(QPointF(cx + s * 0.13, eye_y), eye_r, eye_r)
 
     p.end()
     return QIcon(pm)
@@ -259,6 +358,10 @@ class IconButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
 
+    def set_kind(self, kind: str):
+        self._kind = kind
+        self.update()
+
     def enterEvent(self, e):
         self._hover = True
         self.update()
@@ -280,6 +383,100 @@ class IconButton(QPushButton):
         icon = draw_icon(self._kind, 16, color)
         icon.paint(p, self.rect(), Qt.AlignmentFlag.AlignCenter)
         p.end()
+class SvgIconButton(QPushButton):
+    """Квадратная кнопка с векторной SVG-иконкой и hover-подсветкой.
+    SVG-контент должен использовать fill="currentColor" - цвет подменяется
+    перед рендерингом. Иконка рендерится через QSvgRenderer в QPixmap с
+    учетом devicePixelRatio() для четкости на 100/125/150% DPI Windows."""
+
+    def __init__(self, svg_data: str, color: str, hover_color: str,
+                 hover_bg, hover_border: str, size: int = 28,
+                 icon_size: int = 16, parent=None):
+        super().__init__(parent)
+        self._svg_data = svg_data
+        self._color = color
+        self._hover_color = hover_color
+        self._hover_bg = QColor(hover_bg) if isinstance(hover_bg, str) else hover_bg
+        self._hover_border = hover_border
+        self._icon_size = icon_size
+        self._hover = False
+        self._icon_cache: dict = {}
+        self._last_dpr = 0.0
+
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+
+    def _render_icon(self, color: str) -> QPixmap:
+        cached = self._icon_cache.get(color)
+        if cached is not None:
+            return cached
+
+        dpr = self.devicePixelRatioF() or 1.0
+        physical = max(1, int(round(self._icon_size * dpr)))
+
+        svg_colored = self._svg_data.replace("currentColor", color)
+        renderer = QSvgRenderer()
+        renderer.load(QByteArray(svg_colored.encode("utf-8")))
+
+        pm = QPixmap(physical, physical)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(dpr)
+
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # Painter в логических координатах (DPR применён к pm)
+        renderer.render(painter, QRectF(0, 0, self._icon_size, self._icon_size))
+        painter.end()
+
+        self._icon_cache[color] = pm
+        return pm
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def paintEvent(self, e):
+        # Если окно переместили на монитор с другим DPI - сбрасываем кэш
+        current_dpr = self.devicePixelRatioF() or 1.0
+        if current_dpr != self._last_dpr:
+            self._icon_cache.clear()
+            self._last_dpr = current_dpr
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        if self._hover:
+            bg = self._hover_bg
+            border = QColor(self._hover_border)
+        else:
+            bg = QColor(C.CARD)
+            border = QColor(C.BORDER)
+
+        p.setPen(QPen(border, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 6, 6)
+
+        color = self._hover_color if self._hover else self._color
+        pm = self._render_icon(color)
+
+        x = (self.width() - self._icon_size) // 2
+        y = (self.height() - self._icon_size) // 2
+
+        # pixmap имеет DPR - drawPixmap отрисует в логических координатах
+        p.drawPixmap(QPointF(x, y), pm)
+
+        p.end()        
 
 
 class NavButton(QPushButton):
@@ -395,6 +592,7 @@ class SecondaryButton(QPushButton):
                 background-color: {C.CARD_HOVER};
                 border: 1px solid {C.BORDER_LIGHT};
             }}
+            QPushButton:disabled {{ color: {C.TEXT_MUTED}; }}
         """)
 
 
@@ -527,7 +725,7 @@ class SearchInput(QFrame):
         p.end()
 
 
-# ---------------- OptionRow (исправлен: без фиксированной высоты, с wordWrap) ----------------
+# ---------------- OptionRow ----------------
 
 class OptionRow(QWidget):
     clicked = pyqtSignal(str)
@@ -551,7 +749,7 @@ class OptionRow(QWidget):
 
         d = QLabel(description)
         d.setWordWrap(True)
-        d.setStyleSheet(f"color: {C.TEXT_MUTED}; font-size: 11px; line-height: 1.3;")
+        d.setStyleSheet(f"color: {C.TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(d)
 
     def setChecked(self, checked: bool):
@@ -576,7 +774,6 @@ class OptionRow(QWidget):
             p.setBrush(QColor(C.CARD_HOVER))
         p.drawRoundedRect(r, 8, 8)
 
-        # Радио-индикатор: строго по вертикали заголовка (отступ сверху 12 + половина строки ~10)
         cx, cy = 22.0, 22.0
         ring = QColor(C.ACCENT) if self._checked else QColor(C.TEXT_MUTED)
         p.setPen(QPen(ring, 1.5))
@@ -615,6 +812,7 @@ class SettingRow(QWidget):
 
 class TitleBar(QWidget):
     minimize_clicked = pyqtSignal()
+    maximize_clicked = pyqtSignal()
     close_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -633,23 +831,171 @@ class TitleBar(QWidget):
         self._min_btn.clicked.connect(self.minimize_clicked)
         layout.addWidget(self._min_btn)
 
+        self._max_btn = IconButton("maximize", 32)
+        self._max_btn.clicked.connect(self.maximize_clicked)
+        layout.addWidget(self._max_btn)
+
         self._close_btn = IconButton("close", 32)
         self._close_btn.clicked.connect(self.close_clicked)
         layout.addWidget(self._close_btn)
 
+    def set_maximized(self, maximized: bool):
+        self._max_btn.set_kind("restore" if maximized else "maximize")
+
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = e.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
+            self._drag_pos = (
+                e.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
+            )
 
     def mouseMoveEvent(self, e):
         if self._drag_pos is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            if self.window().isMaximized():
+                return
             self.window().move(e.globalPosition().toPoint() - self._drag_pos)
 
     def mouseReleaseEvent(self, e):
         self._drag_pos = None
 
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.maximize_clicked.emit()
 
-# ---------------- App list model / delegate (виртуализация + pixmap cache) ----------------
+
+# ---------------- Frameless resizer ----------------
+
+class _ResizeHandle(QWidget):
+    """Невидимый виджет-полоса на краю окна. Перехватывает mouse press и
+    запускает системный ресайз (startSystemResize) либо fallback на ручной
+    ресайз через setGeometry, если платформа не поддерживает системный."""
+
+    def __init__(self, window, edges):
+        super().__init__(window)
+        self._edges = edges
+        self._window = window
+        self._pressed = False
+        self._start_geo = None
+        self._start_mouse = None
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setStyleSheet("background: transparent;")
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        handle = self._window.windowHandle()
+        if handle is not None:
+            try:
+                if handle.startSystemResize(self._edges):
+                    return
+            except Exception:
+                pass
+        # Fallback: manual resize
+        self._pressed = True
+        self._start_geo = self._window.geometry()
+        self._start_mouse = e.globalPosition().toPoint()
+
+    def mouseMoveEvent(self, e):
+        if not self._pressed:
+            return
+        dx = e.globalPosition().toPoint().x() - self._start_mouse.x()
+        dy = e.globalPosition().toPoint().y() - self._start_mouse.y()
+        g = self._start_geo
+        x, y, w, h = g.x(), g.y(), g.width(), g.height()
+
+        if self._edges & Qt.Edge.LeftEdge:
+            x += dx
+            w -= dx
+        if self._edges & Qt.Edge.RightEdge:
+            w += dx
+        if self._edges & Qt.Edge.TopEdge:
+            y += dy
+            h -= dy
+        if self._edges & Qt.Edge.BottomEdge:
+            h += dy
+
+        min_w = self._window.minimumWidth()
+        min_h = self._window.minimumHeight()
+        if w < min_w:
+            if self._edges & Qt.Edge.LeftEdge:
+                x = g.x() + g.width() - min_w
+            w = min_w
+        if h < min_h:
+            if self._edges & Qt.Edge.TopEdge:
+                y = g.y() + g.height() - min_h
+            h = min_h
+
+        self._window.setGeometry(x, y, w, h)
+
+    def mouseReleaseEvent(self, e):
+        self._pressed = False
+
+
+class FramelessResizer(QObject):
+    """8 невидимых краевых виджетов для ресайза безрамочного окна."""
+
+    def __init__(self, window, margin: int = 6):
+        super().__init__(window)
+        self._window = window
+        self._margin = margin
+        self._widgets = {}
+        self._build()
+        window.installEventFilter(self)
+        self._reposition()
+
+    def _build(self):
+        specs = [
+            ("top", Qt.Edge.TopEdge, Qt.CursorShape.SizeVerCursor),
+            ("bottom", Qt.Edge.BottomEdge, Qt.CursorShape.SizeVerCursor),
+            ("left", Qt.Edge.LeftEdge, Qt.CursorShape.SizeHorCursor),
+            ("right", Qt.Edge.RightEdge, Qt.CursorShape.SizeHorCursor),
+            ("tl", Qt.Edge.TopEdge | Qt.Edge.LeftEdge, Qt.CursorShape.SizeFDiagCursor),
+            ("tr", Qt.Edge.TopEdge | Qt.Edge.RightEdge, Qt.CursorShape.SizeBDiagCursor),
+            ("bl", Qt.Edge.BottomEdge | Qt.Edge.LeftEdge, Qt.CursorShape.SizeBDiagCursor),
+            ("br", Qt.Edge.BottomEdge | Qt.Edge.RightEdge, Qt.CursorShape.SizeFDiagCursor),
+        ]
+        for name, edges, cursor in specs:
+            w = _ResizeHandle(self._window, edges)
+            w.setCursor(cursor)
+            w.show()
+            self._widgets[name] = w
+
+    def _reposition(self):
+        if self._window.isMaximized() or self._window.isFullScreen():
+            for w in self._widgets.values():
+                w.hide()
+            return
+        for w in self._widgets.values():
+            w.show()
+
+        w = self._window.width()
+        h = self._window.height()
+        m = self._margin
+        c = m * 2
+
+        geo = {
+            "top": (m, 0, w - 2 * m, m),
+            "bottom": (m, h - m, w - 2 * m, m),
+            "left": (0, m, m, h - 2 * m),
+            "right": (w - m, m, m, h - 2 * m),
+            "tl": (0, 0, c, c),
+            "tr": (w - c, 0, c, c),
+            "bl": (0, h - c, c, c),
+            "br": (w - c, h - c, c, c),
+        }
+        for name, widget in self._widgets.items():
+            x, y, ww, hh = geo[name]
+            widget.setGeometry(x, y, ww, hh)
+            widget.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self._window and event.type() == QEvent.Type.Resize:
+            self._reposition()
+        return super().eventFilter(obj, event)
+
+
+# ---------------- App list model / delegate ----------------
 
 class AppListModel(QAbstractListModel):
     def __init__(self, config, parent=None):
@@ -672,7 +1018,6 @@ class AppListModel(QAbstractListModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return app.get("name", "")
         if role == Qt.ItemDataRole.DecorationRole:
-            # Ленивая загрузка pixmap + кэш: главный источник 60+ FPS при скролле
             exe = app.get("exe", "")
             if not exe:
                 return None
@@ -686,7 +1031,6 @@ class AppListModel(QAbstractListModel):
         return None
 
 
-# Кэшированные шрифты (создание QFont в paint() дорогое)
 _FONT_TITLE = QFont("Segoe UI", 9)
 _FONT_TITLE.setWeight(QFont.Weight.Medium)
 _FONT_SUB = QFont("Segoe UI", 8)
@@ -694,6 +1038,7 @@ _FONT_SUB = QFont("Segoe UI", 8)
 
 class AppDelegate(QStyledItemDelegate):
     toggle_requested = pyqtSignal(str, bool)
+    row_clicked = pyqtSignal(str)
 
     ROW_H = 60
     TOGGLE_W = 40
@@ -707,6 +1052,7 @@ class AppDelegate(QStyledItemDelegate):
         self._timer = QTimer(self)
         self._timer.setInterval(16)
         self._timer.timeout.connect(self._tick)
+        self._press_in_toggle = False
 
     def _toggle_pos(self, path_lower: str, locked: bool) -> float:
         if path_lower in self._anim:
@@ -818,18 +1164,29 @@ class AppDelegate(QStyledItemDelegate):
         p.drawEllipse(QRectF(x, rect.top() + margin, d, d))
 
     def editorEvent(self, event, model, option, index):
-        if event.type() == QEvent.Type.MouseButtonRelease:
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             toggle_rect = self._toggle_rect(option.rect)
-            if toggle_rect.contains(pos):
-                path_lower = index.data(Qt.ItemDataRole.UserRole) or ""
-                locked = bool(index.data(Qt.ItemDataRole.UserRole + 1))
-                new_state = not locked
-                if path_lower not in self._anim:
-                    self._anim[path_lower] = 1.0 if locked else 0.0
-                self._start_anim(path_lower, 1.0 if new_state else 0.0)
-                self.toggle_requested.emit(path_lower, new_state)
+            self._press_in_toggle = toggle_rect.contains(pos)
+            return False
+
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            path_lower = index.data(Qt.ItemDataRole.UserRole) or ""
+            if self._press_in_toggle:
+                pos = event.position().toPoint()
+                toggle_rect = self._toggle_rect(option.rect)
+                if toggle_rect.contains(pos):
+                    locked = bool(index.data(Qt.ItemDataRole.UserRole + 1))
+                    new_state = not locked
+                    if path_lower not in self._anim:
+                        self._anim[path_lower] = 1.0 if locked else 0.0
+                    self._start_anim(path_lower, 1.0 if new_state else 0.0)
+                    self.toggle_requested.emit(path_lower, new_state)
+                    return True
+            else:
+                self.row_clicked.emit(path_lower)
                 return True
+
         return False
 
 
@@ -891,13 +1248,16 @@ class LogDelegate(QStyledItemDelegate):
         painter.setPen(QColor(C.TEXT_MUTED))
 
         raw_time = entry.get("time", "")
-        short_time = raw_time
+        # Формат ДД.ММ.ГГГГ ЧЧ:ММ
+        formatted_time = raw_time
         try:
-            short_time = raw_time.split("T")[1].replace(":", ".")
+            dt = datetime.fromisoformat(raw_time)
+            formatted_time = dt.strftime("%d.%m.%Y %H:%M")
         except Exception:
             pass
+
         app = entry.get("app", "")
-        subtitle = f"{app}  {short_time}".strip() if app else short_time
+        subtitle = f"{app}  {formatted_time}".strip() if app else formatted_time
         painter.drawText(QRect(rect.left() + 40, rect.top() + 32, rect.width() - 60, 18),
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          subtitle)
@@ -912,7 +1272,7 @@ class LogDelegate(QStyledItemDelegate):
 
 def make_list_view() -> QListView:
     v = QListView()
-    v.setUniformItemSizes(True)  # оптимизация: делегат возвращает единый sizeHint
+    v.setUniformItemSizes(True)
     v.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
     v.setMouseTracking(True)
     v.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -940,3 +1300,34 @@ def make_list_view() -> QListView:
     """)
     v.viewport().setStyleSheet("background: transparent;")
     return v
+
+
+# ---------------- +/- step buttons (для длительности сессии) ----------------
+
+def make_step_button(text: str) -> QPushButton:
+    btn = QPushButton(text)
+    btn.setFixedSize(32, 32)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setAutoRepeat(False)
+    btn.setStyleSheet(f"""
+        QPushButton {{
+            background-color: {C.CARD_HOVER};
+            color: {C.TEXT};
+            border: 1px solid {C.BORDER};
+            border-radius: 6px;
+            font-size: 16px;
+            font-weight: 600;
+        }}
+        QPushButton:hover {{
+            background-color: {C.BORDER};
+            border: 1px solid {C.BORDER_LIGHT};
+        }}
+        QPushButton:pressed {{
+            background-color: {C.ACCENT};
+            color: white;
+        }}
+        QPushButton:disabled {{
+            color: {C.TEXT_MUTED};
+        }}
+    """)
+    return btn

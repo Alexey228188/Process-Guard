@@ -236,7 +236,7 @@ class LockDialog(_BaseFramelessDialog):
         handles the outcome via those signals. exec() return value is NOT
         available (dialog does not block the caller)."""
         self.setModal(False)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowModal, False)
+        self.setModal(False)
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.show()
 

@@ -7,9 +7,13 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QDialog
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont, QIcon
 
-from core.security import Config
+from core.security import Config, APP_VERSION
 from core.scanner import AppScanner
 from core.guard import ProcessGuard
+from core.win_integration import (
+    elevate_if_needed, ensure_desktop_shortcut, refresh_autostart_path_if_moved,
+)
+from core.watchdog import WatchdogManager, cleanup_stop_flag, run_watchdog
 from ui.main_window import MainWindow
 from ui.lock_dialog import PasswordCreateDialog
 
@@ -19,19 +23,17 @@ APP_USER_MODEL_ID = "processguard.applocker.1.0"
 
 
 def resource_path(relative_path: str) -> str:
-    """Возвращает путь к ресурсу как при запуске из .py, так и из
-    однофайловой сборки PyInstaller (где распакованные ресурсы лежат в
-    sys._MEIPASS)."""
     base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
     return os.path.join(base_path, relative_path)
 
 
 def acquire_single_instance_mutex():
-    """Create a named Windows mutex. Returns handle or None if already exists."""
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         CreateMutexW = kernel32.CreateMutexW
-        CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        CreateMutexW.argtypes = [
+            wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR,
+        ]
         CreateMutexW.restype = wintypes.HANDLE
         handle = CreateMutexW(None, False, MUTEX_NAME)
         ERROR_ALREADY_EXISTS = 183
@@ -41,24 +43,19 @@ def acquire_single_instance_mutex():
             return None
         return handle
     except Exception:
-        return 0  # non-fatal: proceed without single-instance guard
+        return 0
 
 
 def _set_app_user_model_id():
-    """Явный AppUserModelID нужен до создания QApplication: без него
-    панель задач Windows группирует окно с дефолтным ярлыком python.exe
-    (при запуске из .py) или не показывает нашу иконку на кнопке окна
-    (при запуске из .exe)."""
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            APP_USER_MODEL_ID
+        )
     except Exception:
         pass
 
 
 def _load_app_icon() -> QIcon:
-    """Пытается загрузить icon.ico из ресурсов. Возвращает null QIcon,
-    если файл недоступен: вызывающая сторона использует запасную
-    векторную отрисовку."""
     for candidate in ("icon.ico", "icon.png"):
         try:
             path = resource_path(candidate)
@@ -71,9 +68,29 @@ def _load_app_icon() -> QIcon:
     return QIcon()
 
 
-def main():
-    # Порядок важен: AppUserModelID выставляется ДО создания QApplication,
-    # чтобы приложение получило собственную группу на панели задач.
+def _run_watchdog_mode() -> int:
+    """Точка входа для --watchdog <parent_pid>. Никакого UAC/QApplication -
+    сторож лёгкий, только следит за родителем."""
+    try:
+        idx = sys.argv.index("--watchdog")
+        parent_pid = int(sys.argv[idx + 1])
+    except Exception:
+        return 0
+    run_watchdog(parent_pid)
+    return 0
+
+
+def main() -> int:
+    # Watchdog-режим: нас запустил основной процесс. Никаких UAC/Qt.
+    if "--watchdog" in sys.argv:
+        return _run_watchdog_mode()
+
+    # UAC elevation. Если UAC был показан и пользователь согласился -
+    # текущий (не elevated) процесс должен завершиться, а elevated
+    # запустится сам.
+    if not elevate_if_needed():
+        return 0
+
     _set_app_user_model_id()
 
     app = QApplication(sys.argv)
@@ -84,7 +101,7 @@ def main():
     if not icon.isNull():
         app.setWindowIcon(icon)
 
-    # Single instance check
+    # Single instance mutex
     mutex_handle = acquire_single_instance_mutex()
     if mutex_handle is None:
         QMessageBox.information(
@@ -94,35 +111,50 @@ def main():
         )
         return 0
 
+    # Убираем возможный grace-flag от предыдущего запуска
+    cleanup_stop_flag()
+
+    # Ярлык на рабочем столе (только для .exe) + обновление пути в автозагрузке
+    try:
+        if getattr(sys, "frozen", False):
+            ensure_desktop_shortcut("Process Guard")
+        refresh_autostart_path_if_moved("ProcessGuard")
+    except Exception:
+        pass
+
     config = Config()
 
-    # First launch: create master password
+    # Первый запуск - создание мастер-пароля
     if not config.has_password():
         dlg = PasswordCreateDialog()
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return 0
         config.set_password(dlg.password)
         config.add_log("Первичная настройка: мастер-пароль создан", "", True)
-        # enable autostart on first run
         if config._data.get("autostart", True):
             config.set_autostart(True)
 
-    # Start background workers
+    # Фоновые потоки
     scanner = AppScanner()
     guard = ProcessGuard(config)
 
-    window = MainWindow(config, scanner, guard)
+    # Watchdog: отдельный процесс следит за нами; при убийстве - респавн.
+    watchdog_mgr = WatchdogManager()
+    watchdog_mgr.start()
+
+    window = MainWindow(config, scanner, guard, watchdog_mgr=watchdog_mgr)
     if not icon.isNull():
         window.setWindowIcon(icon)
+
+    # Периодически проверяем, жив ли сторож. Если убили - перезапускаем.
+    watchdog_timer = QTimer()
+    watchdog_timer.timeout.connect(watchdog_mgr.check_and_restart)
+    watchdog_timer.start(2000)
 
     if config.start_minimized:
         window.hide()
     else:
         window.show()
-        # Дублирующая страховка: showEvent уже ставит QTimer.singleShot(0),
-        # но дополнительный вызов из main.py гарантирует, что окно откроется
-        # в 1160x840 даже если внутренний таймер showEvent был отложен
-        # менеджером окон. Метод идемпотентен через флаг _geometry_applied.
         QTimer.singleShot(0, window.apply_startup_geometry)
 
     scanner.start()
@@ -130,7 +162,6 @@ def main():
 
     rc = app.exec()
 
-    # Cleanup
     try:
         scanner.stop()
         guard.stop()

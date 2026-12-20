@@ -1,20 +1,30 @@
 import os
+import sys
+import subprocess
+import tempfile
+import webbrowser
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QStackedWidget,
     QFileDialog, QSystemTrayIcon, QMenu, QApplication, QDialog,
-    QSpinBox, QFrame, QScrollArea, QSizePolicy,
+    QSpinBox, QAbstractSpinBox, QFrame, QScrollArea, QSizePolicy,
+    QProgressBar,
 )
 from PyQt6.QtCore import Qt, QTimer, QSize
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QPainter, QPen
 
-from core.security import Config
+from core.security import (
+    Config, APP_VERSION, GITHUB_URL, DISCORD_URL, GITHUB_API_LATEST,
+)
+from core.updater import UpdateChecker, Downloader, build_updater_bat
 from ui.widgets import (
     C, draw_icon, NavButton, TitleBar, Card, SearchInput,
     FilterButton, PrimaryButton, SecondaryButton, DangerButton, ToggleSwitch,
     OptionRow, SettingRow, PasswordField, AppListModel, AppDelegate,
-    LogListModel, LogDelegate, make_list_view,
+    LogListModel, LogDelegate, make_list_view, IconButton,
+    FramelessResizer, make_step_button,
+    SvgIconButton, GITHUB_SVG, DISCORD_SVG,
 )
 from ui.lock_dialog import LockDialog
 
@@ -27,14 +37,15 @@ WARNING_TEXT = (
 
 STARTUP_WIDTH = 1160
 STARTUP_HEIGHT = 840
-MIN_WIDTH = 1120
-MIN_HEIGHT = 820
+MIN_WIDTH = 920
+MIN_HEIGHT = 660
+SIDEBAR_WIDTH = 224
 
 
 def _make_warning_banner(text: str) -> QFrame:
     banner = QFrame()
     banner.setObjectName("warnBanner")
-    banner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+    banner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     banner.setStyleSheet(f"""
         #warnBanner {{
             background-color: {C.CARD};
@@ -157,6 +168,7 @@ class AppsPage(QWidget):
         self._model = AppListModel(config, self)
         self._delegate = AppDelegate(config, self)
         self._delegate.toggle_requested.connect(self._on_toggle)
+        self._delegate.row_clicked.connect(self._on_row_clicked)
 
         self._list = make_list_view()
         self._list.setModel(self._model)
@@ -168,8 +180,6 @@ class AppsPage(QWidget):
         self._empty.setStyleSheet(f"color: {C.TEXT_MUTED}; font-size: 13px;")
         self._empty.hide()
         layout.addWidget(self._empty)
-
-    # ------- public -------
 
     def attach_scanner(self, scanner):
         self._scanner = scanner
@@ -197,12 +207,8 @@ class AppsPage(QWidget):
                     "path_lower": locked,
                 }
 
-        # Иконки НЕ загружаем здесь: делегат запросит QPixmap лениво через
-        # модель и закэширует. Это держит 60+ FPS при 500+ приложениях.
         self._all_apps = sorted(merged.values(), key=lambda a: a["name"].lower())
         self._apply_filter()
-
-    # ------- internal -------
 
     def _on_search(self, text: str):
         self._search_text = text.strip().lower()
@@ -266,6 +272,19 @@ class AppsPage(QWidget):
 
         if self._filter_mode == "protected" and not new_locked:
             QTimer.singleShot(240, self._apply_filter)
+
+    def _on_row_clicked(self, path_lower: str):
+        for a in self._all_apps:
+            if a["path_lower"] == path_lower:
+                exe = a["exe"]
+                if os.path.isfile(exe):
+                    try:
+                        subprocess.Popen(
+                            ["explorer", "/select,", os.path.normpath(exe)]
+                        )
+                    except Exception:
+                        pass
+                break
 
     def _on_add_clicked(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -466,16 +485,24 @@ class SecurityPage(QWidget):
 
         minutes_row = QHBoxLayout()
         minutes_row.setContentsMargins(0, 8, 0, 0)
-        minutes_row.setSpacing(10)
+        minutes_row.setSpacing(8)
 
         minutes_label = QLabel("Длительность сессии:")
         minutes_label.setStyleSheet(f"color: {C.TEXT_DIM}; font-size: 12.5px;")
         minutes_row.addWidget(minutes_label)
 
+        minutes_row.addSpacing(4)
+
+        self._minus_btn = make_step_button("-")
+        self._minus_btn.clicked.connect(self._on_minus)
+        minutes_row.addWidget(self._minus_btn)
+
         self._minutes_spin = QSpinBox()
         self._minutes_spin.setRange(1, 240)
         self._minutes_spin.setSuffix(" мин")
-        self._minutes_spin.setFixedSize(104, 32)
+        self._minutes_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._minutes_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._minutes_spin.setFixedSize(86, 32)
         self._minutes_spin.setStyleSheet(f"""
             QSpinBox {{
                 background-color: {C.CARD_HOVER};
@@ -483,12 +510,19 @@ class SecurityPage(QWidget):
                 border: 1px solid {C.BORDER};
                 border-radius: 6px;
                 padding: 4px 8px;
-                font-size: 12px;
+                font-size: 12.5px;
+                font-weight: 500;
             }}
+            QSpinBox:focus {{ border: 1px solid {C.ACCENT}; }}
             QSpinBox:disabled {{ color: {C.TEXT_MUTED}; }}
         """)
         self._minutes_spin.valueChanged.connect(self._on_minutes)
         minutes_row.addWidget(self._minutes_spin)
+
+        self._plus_btn = make_step_button("+")
+        self._plus_btn.clicked.connect(self._on_plus)
+        minutes_row.addWidget(self._plus_btn)
+
         minutes_row.addStretch()
 
         cl2.addLayout(minutes_row)
@@ -510,6 +544,8 @@ class SecurityPage(QWidget):
         self._minutes_spin.setValue(self.config.session_minutes)
         self._minutes_spin.blockSignals(False)
         self._minutes_spin.setEnabled(mode == "session")
+        self._minus_btn.setEnabled(mode == "session")
+        self._plus_btn.setEnabled(mode == "session")
 
     def _on_option(self, mode: str):
         self.config.session_mode = mode
@@ -517,6 +553,16 @@ class SecurityPage(QWidget):
 
     def _on_minutes(self, value: int):
         self.config.session_minutes = value
+
+    def _on_minus(self):
+        if not self._minutes_spin.isEnabled():
+            return
+        self._minutes_spin.setValue(self._minutes_spin.value() - 1)
+
+    def _on_plus(self):
+        if not self._minutes_spin.isEnabled():
+            return
+        self._minutes_spin.setValue(self._minutes_spin.value() + 1)
 
     def _on_change_password(self):
         old = self._old.text()
@@ -639,28 +685,232 @@ class SettingsPage(QWidget):
         self.refresh()
 
 
+class UpdateDialog(QDialog):
+    def __init__(self, info: dict, watchdog_mgr, parent=None):
+        super().__init__(parent)
+        self.info = info
+        self.watchdog_mgr = watchdog_mgr
+        self._downloader = None
+        self._downloading = False
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Dialog
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(460, 250)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 26, 28, 22)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(10)
+
+        icon_label = QLabel()
+        icon_label.setPixmap(draw_icon("refresh", 22, QColor(C.ACCENT)).pixmap(22, 22))
+        icon_label.setFixedSize(22, 22)
+        header.addWidget(icon_label)
+
+        title = QLabel(f"Доступно обновление v{info['version']}")
+        title.setStyleSheet(f"color: {C.TEXT}; font-size: 15px; font-weight: 600;")
+        header.addWidget(title, 1)
+
+        self._close_btn = IconButton("close", 28)
+        self._close_btn.clicked.connect(self.reject)
+        header.addWidget(self._close_btn)
+        layout.addLayout(header)
+
+        desc = QLabel(
+            "Найдена новая версия Process Guard. "
+            "Скачайте и установите обновление в один клик."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"color: {C.TEXT_DIM}; font-size: 12.5px;")
+        layout.addWidget(desc)
+
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._progress_bar.setFixedHeight(22)
+        self._progress_bar.setVisible(False)
+        self._progress_bar.setStyleSheet(f"""
+            QProgressBar {{
+                background-color: {C.CARD_HOVER};
+                border: 1px solid {C.BORDER};
+                border-radius: 4px;
+                text-align: center;
+                color: {C.TEXT};
+                font-size: 11px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {C.ACCENT};
+                border-radius: 3px;
+            }}
+        """)
+        layout.addWidget(self._progress_bar)
+
+        self._status = QLabel("")
+        self._status.setStyleSheet(f"color: {C.TEXT_MUTED}; font-size: 11.5px;")
+        self._status.setFixedHeight(16)
+        layout.addWidget(self._status)
+
+        layout.addStretch()
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch()
+
+        self._remind_btn = SecondaryButton("Напомнить позже")
+        self._remind_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self._remind_btn)
+
+        self._download_btn = PrimaryButton("Скачать")
+        self._download_btn.clicked.connect(self._on_download)
+        btn_row.addWidget(self._download_btn)
+
+        layout.addLayout(btn_row)
+
+    def _center(self):
+        scr = QApplication.primaryScreen()
+        if scr is None:
+            return
+        g = scr.availableGeometry()
+        self.move(
+            g.left() + (g.width() - self.width()) // 2,
+            g.top() + (g.height() - self.height()) // 2,
+        )
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._center()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor(C.BORDER), 1))
+        p.setBrush(QColor(24, 24, 27, 252))
+        p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 14, 14)
+        p.end()
+
+    def reject(self):
+        if self._downloading:
+            return
+        super().reject()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(e)
+
+    def _on_download(self):
+        url = self.info.get("download_url")
+        if not url:
+            self._status.setText("Не удалось найти ссылку на скачивание")
+            self._status.setStyleSheet(f"color: {C.DANGER}; font-size: 11.5px;")
+            return
+
+        filename = self.info.get("exe_name") or "ProcessGuard_update.exe"
+        dest = os.path.join(tempfile.gettempdir(), filename)
+
+        self._downloader = Downloader(url, dest, self)
+        self._downloader.progress.connect(self._on_progress)
+        self._downloader.finished.connect(self._on_downloaded)
+        self._downloader.error.connect(self._on_error)
+
+        self._downloading = True
+        self._download_btn.setEnabled(False)
+        self._download_btn.setText("Загрузка...")
+        self._remind_btn.setEnabled(False)
+        self._close_btn.setEnabled(False)
+        self._progress_bar.setVisible(True)
+        self._status.setText("Подготовка к загрузке...")
+
+        self._downloader.start_async()
+
+    def _on_progress(self, pct: int):
+        self._progress_bar.setValue(pct)
+        self._status.setText(f"Загружено {pct}%")
+
+    def _on_downloaded(self, path: str):
+        self._downloading = False
+        self._progress_bar.setValue(100)
+        self._status.setText("Загрузка завершена, установка...")
+        self._status.setStyleSheet(f"color: {C.SUCCESS}; font-size: 11.5px;")
+        QTimer.singleShot(500, lambda: self._apply_update(path))
+
+    def _on_error(self, msg: str):
+        self._downloading = False
+        self._status.setText(f"Ошибка загрузки: {msg}")
+        self._status.setStyleSheet(f"color: {C.DANGER}; font-size: 11.5px;")
+        self._download_btn.setEnabled(True)
+        self._download_btn.setText("Скачать")
+        self._remind_btn.setEnabled(True)
+        self._close_btn.setEnabled(True)
+        self._progress_bar.setVisible(False)
+
+    def _apply_update(self, new_exe_path: str):
+        if not getattr(sys, "frozen", False):
+            self._status.setText(
+                "Автообновление доступно только для .exe сборки"
+            )
+            self._status.setStyleSheet(f"color: {C.DANGER}; font-size: 11.5px;")
+            self._download_btn.setEnabled(True)
+            self._download_btn.setText("Скачать")
+            self._remind_btn.setEnabled(True)
+            self._close_btn.setEnabled(True)
+            return
+
+        current_exe = sys.executable
+
+        try:
+            bat_path = build_updater_bat(current_exe, new_exe_path)
+        except Exception as e:
+            self._status.setText(f"Ошибка подготовки установки: {e}")
+            self._status.setStyleSheet(f"color: {C.DANGER}; font-size: 11.5px;")
+            return
+
+        try:
+            if self.watchdog_mgr is not None:
+                self.watchdog_mgr.stop_gracefully()
+        except Exception:
+            pass
+
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", bat_path],
+                creationflags=0x08000000,
+                close_fds=True,
+            )
+        except Exception as e:
+            self._status.setText(f"Ошибка запуска установщика: {e}")
+            self._status.setStyleSheet(f"color: {C.DANGER}; font-size: 11.5px;")
+            return
+
+        QApplication.instance().quit()
+
+
 class MainWindow(QWidget):
-    def __init__(self, config: Config, scanner, guard, parent=None):
+    def __init__(self, config: Config, scanner, guard, watchdog_mgr=None, parent=None):
         super().__init__(parent)
         self.config = config
         self.scanner = scanner
         self.guard = guard
+        self.watchdog_mgr = watchdog_mgr
 
-        # Dialog dedup state:
-        # - _active_auth_dialog: single auth dialog (tray / settings / exit)
-        # - _active_dialogs: per-exe dialogs for launched protected apps
         self._active_auth_dialog = None
         self._active_dialogs: dict[str, LockDialog] = {}
 
         self._force_quit = False
         self._geometry_applied = False
+        self._update_dialog = None
+        self._update_dismissed = False
 
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-        # Минимальный и стартовый размеры. Минимум не даёт Qt сжать окно
-        # ниже читаемых габаритов при первом show(), а sizeHint + showEvent
-        # гарантируют, что окно реально откроется в 1160x840.
         self.setMinimumSize(MIN_WIDTH, MIN_HEIGHT)
         self.resize(STARTUP_WIDTH, STARTUP_HEIGHT)
 
@@ -682,10 +932,12 @@ class MainWindow(QWidget):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # --- sidebar ---
+        # =====================================================================
+        # ЛЕВАЯ БОКОВАЯ ПАНЕЛЬ (SIDEBAR)
+        # =====================================================================
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(224)
+        sidebar.setFixedWidth(SIDEBAR_WIDTH)
         sidebar.setStyleSheet(f"""
             #sidebar {{
                 background-color: {C.BG};
@@ -698,6 +950,7 @@ class MainWindow(QWidget):
         sl.setContentsMargins(12, 14, 12, 14)
         sl.setSpacing(4)
 
+        # --- логотип + заголовок ---
         logo_row = QHBoxLayout()
         logo_row.setContentsMargins(10, 0, 0, 12)
         logo_row.setSpacing(10)
@@ -713,6 +966,7 @@ class MainWindow(QWidget):
         logo_row.addStretch()
         sl.addLayout(logo_row)
 
+        # --- кнопки навигации ---
         self._nav_buttons = []
         self._nav_apps = NavButton("apps", "Приложения")
         self._nav_log = NavButton("log", "Журнал событий")
@@ -725,14 +979,49 @@ class MainWindow(QWidget):
 
         sl.addStretch()
 
-        ver = QLabel("v1.0.0")
-        ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # --- версия + соцсети в одной строке ---
+        ver_row = QHBoxLayout()
+        ver_row.setContentsMargins(10, 6, 4, 4)
+        ver_row.setSpacing(6)
+
+        ver = QLabel(f"v{APP_VERSION}")
         ver.setStyleSheet(f"color: {C.TEXT_MUTED}; font-size: 11px;")
-        sl.addWidget(ver)
+        ver_row.addWidget(ver)
+        ver_row.addStretch()
+
+        github_btn = SvgIconButton(
+            svg_data=GITHUB_SVG,
+            color="#E4E4E7",
+            hover_color="#FFFFFF",
+            hover_bg="#27272A",
+            hover_border="#52525B",
+            size=28,
+            icon_size=15,
+        )
+        github_btn.setToolTip("Открыть репозиторий GitHub")
+        github_btn.clicked.connect(lambda: webbrowser.open(GITHUB_URL))
+        ver_row.addWidget(github_btn)
+
+        discord_btn = SvgIconButton(
+            svg_data=DISCORD_SVG,
+            color="#5865F2",
+            hover_color="#FFFFFF",
+            hover_bg=QColor(88, 101, 242, 51),
+            hover_border="#5865F2",
+            size=28,
+            icon_size=15,
+        )
+        discord_btn.setToolTip("Связаться в Discord")
+        discord_btn.clicked.connect(lambda: webbrowser.open(DISCORD_URL))
+        ver_row.addWidget(discord_btn)
+
+        sl.addLayout(ver_row)
 
         main_layout.addWidget(sidebar)
 
-        # --- right side ---
+        # =====================================================================
+        # ПРАВАЯ ЧАСТЬ: заголовок окна + QStackedWidget со страницами
+        # =====================================================================
         right = QWidget()
         right.setObjectName("right")
         right.setStyleSheet("#right { background-color: transparent; }")
@@ -742,6 +1031,7 @@ class MainWindow(QWidget):
 
         self._title_bar = TitleBar()
         self._title_bar.minimize_clicked.connect(self.showMinimized)
+        self._title_bar.maximize_clicked.connect(self._toggle_maximize)
         self._title_bar.close_clicked.connect(self.close)
         rl.addWidget(self._title_bar)
 
@@ -757,6 +1047,7 @@ class MainWindow(QWidget):
         self._stack.addWidget(self._settings_page)
         rl.addWidget(self._stack, 1)
 
+        # stretch = 1: правая часть забирает всё оставшееся место по ширине
         main_layout.addWidget(right, 1)
 
         # --- nav wiring ---
@@ -777,6 +1068,16 @@ class MainWindow(QWidget):
 
         self._setup_tray()
 
+        # --- frameless resize ---
+        self._resizer = FramelessResizer(self, margin=6)
+
+        # --- update checker ---
+        self._update_checker = UpdateChecker(self)
+        self._update_checker.update_available.connect(self._on_update_available)
+        self._update_checker.no_update.connect(lambda: None)
+        self._update_checker.error.connect(lambda msg: None)
+        QTimer.singleShot(3000, self._update_checker.check_async)
+
     # ------- startup geometry -------
 
     def sizeHint(self) -> QSize:
@@ -791,30 +1092,42 @@ class MainWindow(QWidget):
             QTimer.singleShot(0, self.apply_startup_geometry)
 
     def apply_startup_geometry(self):
-        """Принудительно ставит окно по центру экрана с размером 1160x840.
-        Идемпотентно: повторные вызовы безопасны (флаг _geometry_applied)."""
         if self._geometry_applied:
             return
-
         screen = QApplication.primaryScreen()
         if screen is None:
             self._geometry_applied = True
             return
-
         geo = screen.availableGeometry()
         w = min(STARTUP_WIDTH, geo.width())
         h = min(STARTUP_HEIGHT, geo.height())
         x = geo.left() + (geo.width() - w) // 2
         y = geo.top() + (geo.height() - h) // 2
-
         self.setGeometry(x, y, w, h)
-
         if self.layout() is not None:
             self.layout().activate()
         if self._container.layout() is not None:
             self._container.layout().activate()
-
         self._geometry_applied = True
+
+    # ------- maximize / restore -------
+
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+            self._title_bar.set_maximized(False)
+        else:
+            self.showMaximized()
+            self._title_bar.set_maximized(True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange:
+            is_max = self.isMaximized() or self.isFullScreen()
+            if hasattr(self, "_title_bar") and self._title_bar is not None:
+                self._title_bar.set_maximized(is_max)
+            if hasattr(self, "_resizer") and self._resizer is not None:
+                self._resizer._reposition()
 
     # ------- tray -------
 
@@ -870,10 +1183,6 @@ class MainWindow(QWidget):
             self._on_tray_open()
 
     def _verify_password(self, reason: str) -> bool:
-        """Modal password check for tray / settings / exit.
-        Only one auth dialog can be open at a time: repeated calls (e.g. user
-        double-clicks tray icon while the dialog is showing) raise the existing
-        dialog and return False without creating a duplicate."""
         if self._active_auth_dialog is not None and self._active_auth_dialog.isVisible():
             self._active_auth_dialog.raise_()
             self._active_auth_dialog.activateWindow()
@@ -898,7 +1207,6 @@ class MainWindow(QWidget):
     def _on_lock_all(self):
         if not self._verify_password("Сброс доверенных сессий"):
             return
-        # Close any app-launch dialogs and kill their pending pids
         for exe_lower, dlg in list(self._active_dialogs.items()):
             try:
                 dlg.reject()
@@ -916,18 +1224,32 @@ class MainWindow(QWidget):
         if not self._verify_password("Выход из Process Guard"):
             return
         self._force_quit = True
-        # Reject open dialogs first (triggers deny_exe -> kills their pending pids)
+
         for exe_lower, dlg in list(self._active_dialogs.items()):
             try:
                 dlg.reject()
             except Exception:
                 pass
         self._active_dialogs.clear()
-        # Safety net: kill any remaining pending pids so no frozen orphans survive
+
+        if self._update_dialog is not None:
+            try:
+                self._update_dialog.reject()
+            except Exception:
+                pass
+            self._update_dialog = None
+
         try:
             self.guard.deny_all_pending()
         except Exception:
             pass
+
+        try:
+            if self.watchdog_mgr is not None:
+                self.watchdog_mgr.stop_gracefully()
+        except Exception:
+            pass
+
         self._tray.hide()
         self.scanner.stop()
         self.guard.stop()
@@ -958,9 +1280,6 @@ class MainWindow(QWidget):
     # ------- locked process handling -------
 
     def _on_locked_process(self, exe_lower: str, pid: int):
-        """One dialog per locked .exe. Same app launched twice -> single dialog
-        (raise existing, guard handles all pending pids on accept/deny).
-        Different apps -> each gets its own dialog (window-modal, non-blocking)."""
         existing = self._active_dialogs.get(exe_lower)
         if existing is not None:
             if existing.isVisible():
@@ -970,11 +1289,8 @@ class MainWindow(QWidget):
                 self.config.add_log(
                     "Повторная попытка запуска (диалог уже открыт)", app_name, True
                 )
-                # Guard already suspended this pid; it sits in guard._pending.
-                # When dialog resolves, approve_exe/deny_exe handles all pending pids.
                 return
             else:
-                # Stale reference - clean up and fall through to create new dialog
                 self._active_dialogs.pop(exe_lower, None)
 
         app_name = Path(exe_lower).stem
@@ -1005,6 +1321,22 @@ class MainWindow(QWidget):
         app_name = Path(exe_lower).stem
         self.config.add_log("Запуск приложения запрещен", app_name, False)
         self.guard.deny_exe(exe_lower)
+
+    # ------- update flow -------
+
+    def _on_update_available(self, info: dict):
+        if self._update_dismissed:
+            return
+        if self._update_dialog is not None and self._update_dialog.isVisible():
+            return
+        dlg = UpdateDialog(info, self.watchdog_mgr, self)
+        dlg.rejected.connect(self._on_update_dismissed)
+        self._update_dialog = dlg
+        dlg.show()
+
+    def _on_update_dismissed(self):
+        self._update_dismissed = True
+        self._update_dialog = None
 
     # ------- close -------
 
