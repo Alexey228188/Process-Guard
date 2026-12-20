@@ -39,8 +39,8 @@ Process Guard
 • Автозагрузка Windows: программа автоматически запускается вместе с системой, при необходимости эту опцию можно отключить одним переключателем в настройках.
 
 <p>
-  <a href="https://github.com/Alexey228188/Process-Guard/releases/download/v1.0.0/ProcessGuard.exe">
-    <b>Скачать ProcessGuard.exe (v1.0.0)</b>
+  <a href="https://github.com/Alexey228188/Process-Guard/releases/download/v1.1.0/ProcessGuard.exe">
+    <b>Скачать ProcessGuard.exe (v1.1.0)</b>
   </a>
 </p>
 
