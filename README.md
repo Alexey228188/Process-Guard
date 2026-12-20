@@ -38,7 +38,6 @@ Process Guard
 • Защита самого Process Guard: открытие настроек, смена параметров и выход из программы через трей также защищены мастер-паролем.
 • Автозагрузка Windows: программа автоматически запускается вместе с системой, при необходимости эту опцию можно отключить одним переключателем в настройках.
 
-**[Скачать ProcessGuard.exe (v1.0.0)]([https://github.com](https://github.com/Alexey228188/Process-Guard/releases/download/v1.0.0/ProcessGuard.exe
-))**
+**[Скачать ProcessGuard.exe (v1.0.0)]([https://github.com](https://github.com/Alexey228188/Process-Guard/releases/download/v1.0.0/ProcessGuard.exe)**
 
 Примечание: при первом запуске Windows SmartScreen может вывести стандартное предупреждение для неизвестного издателя — нажмите «Подробнее» и «Выполнить в любом случае».
